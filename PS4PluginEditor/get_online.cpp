@@ -22,10 +22,13 @@
 #define ONLINE_NET_POOL_SIZE (1024 * 1024)
 #define ONLINE_HTTP_POOL_SIZE (1024 * 1024)
 #define ONLINE_SSL_POOL_SIZE (128 * 1024)
-#define ONLINE_MANIFEST_MAX (192 * 1024)
+#define ONLINE_MANIFEST_MAX (512 * 1024)
 #define ONLINE_PLUGIN_MAX (64 * 1024 * 1024)
 #define ONLINE_IMAGE_MAX (4 * 1024 * 1024)
 #define ONLINE_READ_CHUNK 16384
+// Root category grid: 3 columns x 2 rows per page. The cards are tall (artwork + title), so a third
+// row would run under the button bar; more categories simply continue on the next page.
+#define ONLINE_ROOT_PAGE_SIZE 6
 // The catalog list is re-downloaded at most this often (SQUARE forces a refresh).
 #define ONLINE_MANIFEST_CACHE_SECONDS (15 * 60)
 
@@ -55,6 +58,7 @@ struct OnlineCategoryArtwork
     bool tried;
 };
 static OnlineCategoryArtwork sOnlineCategories[MAX_GET_ONLINE_ITEMS] = {};
+static int sOnlineSkippedEntries = 0; // plugin entries ignored (bad path or catalog full)
 static int sOnlineCategoryCount = 0;
 struct OnlineBrowserTile
 {
@@ -726,15 +730,37 @@ static bool JsonGetNestedStringField(const char *objectStart, const char *object
     return false;
 }
 
+// A category is the first folder of a catalog path ("RDR2/Some Plugin.prx" -> category "RDR2").
+// Any category is accepted, so adding a new one only needs a new folder + entries in plugins.json -
+// no code change. The name must be a plain, short, printable ASCII folder name. This is safe because
+// the category never reaches the local filesystem: downloads are always saved under the plugin's
+// base file name inside the GoldHEN plugins folder.
+static bool IsSafeCategoryName(const char *name, size_t length)
+{
+    if (length == 0 || length > 63) return false;
+    if (name[0] == '.' || name[0] == ' ' || name[length - 1] == ' ' || name[length - 1] == '.') return false;
+    for (size_t i = 0; i < length; ++i)
+    {
+        const unsigned char c = (unsigned char)name[i];
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                             c == ' ' || c == '-' || c == '_' || c == '.' || c == '&' || c == '+' ||
+                             c == '(' || c == ')' || c == '\'';
+        if (!allowed) return false;
+    }
+    if (length == 4 && strncasecmp(name, "pngs", 4) == 0) return false; // artwork folder, never plugins
+    return true;
+}
+
 static bool IsSafeCatalogFile(const char *path)
 {
     if (!path || !path[0] || path[0] == '/' || strstr(path, "..") || strchr(path, '\\')) return false;
-    if (!(strncmp(path, "GTA V/", 6) == 0 || strncmp(path, "MODS/", 5) == 0 ||
-          strncmp(path, "Online/", 7) == 0 || strncmp(path, "GoldHEN/", 8) == 0)) return false;
+    if (strstr(path, "//") || strstr(path, "/./")) return false;
+    const char *slash = strchr(path, '/');
+    if (!slash || slash[1] == '\0') return false; // must live inside a category folder
+    if (!IsSafeCategoryName(path, (size_t)(slash - path))) return false;
     const char *dot = strrchr(path, '.');
     return dot && (strcasecmp(dot, ".prx") == 0 || strcasecmp(dot, ".sprx") == 0);
 }
-
 static bool IsSafeCatalogImage(const char *path)
 {
     return path && strncmp(path, "pngs/", 5) == 0 && path[0] != '/' &&
@@ -872,11 +898,16 @@ static void AddOnlineCategoryFromObject(const char *start, const char *end)
 
 static void AddOnlineEntryFromObject(const char *start, const char *end)
 {
-    if (gOnlineCount >= MAX_GET_ONLINE_ITEMS) return;
+    if (gOnlineCount >= MAX_GET_ONLINE_ITEMS) { ++sOnlineSkippedEntries; return; }
 
     GetOnlineEntry entry = {};
     if (!JsonGetStringField(start, end, "file", entry.file, sizeof(entry.file))) return;
-    if (!IsSafeCatalogFile(entry.file)) return;
+    if (!IsSafeCatalogFile(entry.file))
+    {
+        ++sOnlineSkippedEntries;
+        printf("[online-manifest] skipped unsafe or invalid path '%s'\n", entry.file);
+        return;
+    }
 
     JsonGetStringField(start, end, "title", entry.title, sizeof(entry.title));
     JsonGetStringField(start, end, "author", entry.author, sizeof(entry.author));
@@ -916,6 +947,7 @@ static void AddOnlineEntryFromObject(const char *start, const char *end)
 
 static int ParseOnlineManifest(const char *json, size_t size)
 {
+    sOnlineSkippedEntries = 0;
     gOnlineCount = 0;
     memset(gOnlineEntries, 0, sizeof(gOnlineEntries));
     for (int i = 0; i < sOnlineCategoryCount; ++i) FreePngImage(&sOnlineCategories[i].decoded);
@@ -1314,8 +1346,11 @@ static void RunOnlineLoad()
     {
         RebuildOnlineBrowserTiles();
         sOnlineLoadStage = ONLINE_STAGE_READY;
-        snprintf(gStatus, sizeof(gStatus), "%d plugin(s) loaded%s", count,
-                 sOnlineLoadedFromCache ? " (saved copy, SQUARE to refresh)" : " from GitHub");
+        char skipped[48] = "";
+        if (sOnlineSkippedEntries > 0)
+            snprintf(skipped, sizeof(skipped), ", %d skipped", sOnlineSkippedEntries);
+        snprintf(gStatus, sizeof(gStatus), "%d plugin(s) loaded%s%s", count,
+                 sOnlineLoadedFromCache ? " (saved copy, SQUARE to refresh)" : " from GitHub", skipped);
     }
     else
     {
@@ -1405,7 +1440,7 @@ static void LoadNextOnlineImage()
         !sOnlineBrowserTiles[gOnlineCursor].isFolder &&
         LoadEntryQrIfNeeded(sOnlineBrowserTiles[gOnlineCursor].entryIndex))
         return;
-    int first = gOnlineScroll, count = sOnlineCurrentFolder[0] ? 10 : GAME_PAGE_SIZE;
+    int first = gOnlineScroll, count = sOnlineCurrentFolder[0] ? 10 : ONLINE_ROOT_PAGE_SIZE;
     for (int i = first; i < first + count && i < sOnlineBrowserTileCount; ++i)
         if (LoadTileArtworkIfNeeded(i)) return;
 }
@@ -1583,7 +1618,7 @@ static void HandleGetOnlineInput(uint32_t pressed)
         if (gOnlineCursor < gOnlineScroll) gOnlineScroll = gOnlineCursor;
         if (gOnlineCursor >= gOnlineScroll + visibleRows) gOnlineScroll = gOnlineCursor - visibleRows + 1;
     }
-    else gOnlineScroll = (gOnlineCursor / GAME_PAGE_SIZE) * GAME_PAGE_SIZE;
+    else gOnlineScroll = (gOnlineCursor / ONLINE_ROOT_PAGE_SIZE) * ONLINE_ROOT_PAGE_SIZE;
 
     if (pressed & ORBIS_PAD_BUTTON_CROSS)
     {
@@ -1903,10 +1938,10 @@ void DrawGetOnline(Scene2D *scene, FT_Face largeFont, FT_Face smallFont)
         return;
     }
 
-    const int pageStart = (gOnlineCursor / GAME_PAGE_SIZE) * GAME_PAGE_SIZE;
+    const int pageStart = (gOnlineCursor / ONLINE_ROOT_PAGE_SIZE) * ONLINE_ROOT_PAGE_SIZE;
     // Spacious category tiles: artwork first, crisp large title below.
     const int cardW = 590, cardH = 248, startX = 55, startY = 190, gapX = 20, gapY = 16;
-    for (int slot = 0; slot < GAME_PAGE_SIZE; ++slot)
+    for (int slot = 0; slot < ONLINE_ROOT_PAGE_SIZE; ++slot)
     {
         int index = pageStart + slot;
         if (index >= sOnlineBrowserTileCount) break;
@@ -1962,12 +1997,12 @@ void DrawGetOnline(Scene2D *scene, FT_Face largeFont, FT_Face smallFont)
         Color titleColor = active ? ACCENT : WHITE;
         scene->DrawText(title, largeFont, titleX, y + 232, fill, titleColor);
     }
-    if (sOnlineBrowserTileCount > GAME_PAGE_SIZE)
+    if (sOnlineBrowserTileCount > ONLINE_ROOT_PAGE_SIZE)
     {
         char pageText[64];
-        snprintf(pageText, sizeof(pageText), "PAGE %d / %d", pageStart / GAME_PAGE_SIZE + 1,
-                 (sOnlineBrowserTileCount + GAME_PAGE_SIZE - 1) / GAME_PAGE_SIZE);
-        scene->DrawText(pageText, smallFont, 1630, 925, BG, MUTED);
+        snprintf(pageText, sizeof(pageText), "PAGE %d / %d", pageStart / ONLINE_ROOT_PAGE_SIZE + 1,
+                 (sOnlineBrowserTileCount + ONLINE_ROOT_PAGE_SIZE - 1) / ONLINE_ROOT_PAGE_SIZE);
+        scene->DrawText(pageText, smallFont, 1865 - TextWidth(smallFont, pageText), 925, BG, MUTED);
     }
 
     if (gOnlineConfirmOverwrite)
